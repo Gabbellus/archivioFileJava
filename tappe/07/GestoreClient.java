@@ -1,0 +1,214 @@
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.HashMap;
+
+public class GestoreClient extends Thread {
+
+    private static final String[][] TIPI = {
+        {"txt", "text/plain; charset=utf-8"},
+        {"md",  "text/markdown; charset=utf-8"},
+        {"csv", "text/csv; charset=utf-8"}
+    };
+
+    private Socket socket;
+    private File dirDocumenti;
+
+    public GestoreClient(Socket socket, File dirDocumenti) {
+        this.socket = socket;
+        this.dirDocumenti = dirDocumenti;
+    }
+
+    @Override
+    public void run() {
+        try (Socket s = this.socket) {
+            gestisci();
+        } catch (IOException e) {
+            System.err.println("Errore connessione: " + e.getMessage());
+        }
+    }
+
+    private void gestisci() throws IOException {
+        BufferedReader in = new BufferedReader(
+                new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+        PrintWriter out = new PrintWriter(
+                new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
+
+        String primaRiga = in.readLine();
+        if (primaRiga == null) {
+            return;
+        }
+        System.out.println(primaRiga);
+
+        HashMap<String, String> headers = new HashMap<>();
+        boolean fineHeader = false;
+        boolean headerErrato = false;
+
+        String riga;
+        while ((riga = in.readLine()) != null) {
+            System.out.println(riga);
+            if (riga.isEmpty()) {
+                fineHeader = true;
+                break;
+            }
+            int pos = riga.indexOf(':');
+            if (pos <= 0) {
+                headerErrato = true;
+            } else {
+                String chiave = riga.substring(0, pos).trim().toLowerCase();
+                String valore = riga.substring(pos + 1).trim();
+                headers.put(chiave, valore);
+            }
+        }
+
+        if (!fineHeader) {
+            return;
+        }
+
+        if (headers.containsKey("user-agent")) {
+            System.out.println("User-Agent: " + headers.get("user-agent"));
+        }
+
+        if (headerErrato || primaRiga.trim().isEmpty()) {
+            inviaRisposta(out, 400, "Bad Request", "text/plain; charset=utf-8", "Richiesta non valida.");
+            return;
+        }
+
+        String[] parti = primaRiga.trim().split("\\s+");
+        if (parti.length != 3) {
+            inviaRisposta(out, 400, "Bad Request", "text/plain; charset=utf-8", "La richiesta deve avere tre parti.");
+            return;
+        }
+
+        String comando = parti[0];
+        String risorsa = parti[1];
+        String versione = parti[2];
+
+        if (!risorsa.startsWith("/") || !versione.startsWith("ARCH/")) {
+            inviaRisposta(out, 400, "Bad Request", "text/plain; charset=utf-8", "Risorsa o versione non valida.");
+            return;
+        }
+
+        if (!versione.equals("ARCH/1.0")) {
+            inviaRisposta(out, 505, "Version Not Supported", "text/plain; charset=utf-8", "Versione non supportata.");
+            return;
+        }
+
+        if (!comando.equals("LEGGI")) {
+            inviaRisposta(out, 501, "Not Implemented", "text/plain; charset=utf-8", "Comando non supportato.");
+            return;
+        }
+
+        String nomeFile = risorsa.substring(1);
+        if (!nomeValido(nomeFile)) {
+            inviaRisposta(out, 400, "Bad Request", "text/plain; charset=utf-8", "Nome file non ammesso.");
+            return;
+        }
+
+        String accept = headers.get("accept");
+        File fileTrovato = null;
+        String mimeTrovato = null;
+        boolean esisteAltroTipo = false;
+
+        if (accept == null || accept.contains("*/*")) {
+            for (int i = 0; i < TIPI.length; i++) {
+                File f = new File(dirDocumenti, nomeFile + "." + TIPI[i][0]);
+                if (f.isFile()) {
+                    fileTrovato = f;
+                    mimeTrovato = TIPI[i][1];
+                    break;
+                }
+            }
+        } else {
+            String[] preferenze = accept.split(",");
+            for (int i = 0; i < preferenze.length; i++) {
+                String mimeReq = pulisciTipo(preferenze[i]);
+                String ext = trovaEstensione(mimeReq);
+                if (ext != null) {
+                    File f = new File(dirDocumenti, nomeFile + "." + ext);
+                    if (f.isFile()) {
+                        fileTrovato = f;
+                        mimeTrovato = trovaMime(ext);
+                        break;
+                    }
+                }
+            }
+            if (fileTrovato == null) {
+                for (int i = 0; i < TIPI.length; i++) {
+                    File f = new File(dirDocumenti, nomeFile + "." + TIPI[i][0]);
+                    if (f.isFile()) {
+                        esisteAltroTipo = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (fileTrovato == null) {
+            if (esisteAltroTipo) {
+                inviaRisposta(out, 406, "Not Acceptable", "text/plain; charset=utf-8", "Formato non disponibile.");
+            } else {
+                inviaRisposta(out, 404, "Not Found", "text/plain; charset=utf-8",
+                        "Il file \"" + nomeFile + "\" non esiste.");
+            }
+            return;
+        }
+
+        try {
+            byte[] dati = Files.readAllBytes(fileTrovato.toPath());
+            String contenuto = new String(dati, StandardCharsets.UTF_8);
+            inviaRisposta(out, 200, "OK", mimeTrovato, contenuto);
+        } catch (IOException e) {
+            inviaRisposta(out, 500, "Internal Server Error", "text/plain; charset=utf-8",
+                    "Errore nella lettura del file.");
+        }
+    }
+
+    private void inviaRisposta(PrintWriter out, int codice, String frase, String tipo, String contenuto) {
+        System.out.println("Stato: " + codice);
+        byte[] byteContenuto = contenuto.getBytes(StandardCharsets.UTF_8);
+        out.println("ARCH/1.0 " + codice + " " + frase);
+        out.println("Content-Type: " + tipo);
+        out.println("Content-Length: " + byteContenuto.length);
+        out.println();
+        out.print(contenuto);
+        out.flush();
+    }
+
+    private boolean nomeValido(String nome) {
+        if (nome.isEmpty()) {
+            return false;
+        }
+        if (nome.contains(".") || nome.contains("/") || nome.contains("\\")) {
+            return false;
+        }
+        return true;
+    }
+
+    private String pulisciTipo(String tipo) {
+        int pos = tipo.indexOf(';');
+        if (pos != -1) {
+            tipo = tipo.substring(0, pos);
+        }
+        return tipo.trim().toLowerCase();
+    }
+
+    private String trovaEstensione(String mime) {
+        for (int i = 0; i < TIPI.length; i++) {
+            if (pulisciTipo(TIPI[i][1]).equals(mime)) {
+                return TIPI[i][0];
+            }
+        }
+        return null;
+    }
+
+    private String trovaMime(String estensione) {
+        for (int i = 0; i < TIPI.length; i++) {
+            if (TIPI[i][0].equalsIgnoreCase(estensione)) {
+                return TIPI[i][1];
+            }
+        }
+        return null;
+    }
+}
